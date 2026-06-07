@@ -1,0 +1,145 @@
+{
+  "name": "MPE — RAG Document Ingestion Pipeline (PostgreSQL + pgvector)",
+  "description": "Ingests documents from multiple sources (S3, Google Drive, URLs), chunks them, generates embeddings via OpenAI, stores in PostgreSQL pgvector, and confirms indexing via webhook.",
+  "version": "1.0",
+  "nodes": [
+    {
+      "id": "schedule-trigger",
+      "name": "Schedule Trigger (Daily Sync)",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1,
+      "position": [200, 300],
+      "parameters": {
+        "rule": { "interval": [{ "field": "hours", "hoursInterval": 24 }] }
+      }
+    },
+    {
+      "id": "fetch-documents",
+      "name": "Fetch New Documents from Airtable",
+      "type": "n8n-nodes-base.airtable",
+      "typeVersion": 2,
+      "position": [420, 300],
+      "parameters": {
+        "operation": "list",
+        "base": { "value": "appMPEDocBase" },
+        "table": { "value": "tblDocuments" },
+        "filterByFormula": "AND({Status}='pending_ingestion', {Active}=1)"
+      },
+      "credentials": { "airtableTokenApi": "MPE-Airtable" }
+    },
+    {
+      "id": "split-docs",
+      "name": "Split into Individual Documents",
+      "type": "n8n-nodes-base.splitInBatches",
+      "typeVersion": 3,
+      "position": [640, 300],
+      "parameters": { "batchSize": 1 }
+    },
+    {
+      "id": "fetch-content",
+      "name": "Fetch Document Content",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [860, 300],
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $json.fields.ContentURL }}",
+        "responseFormat": "text"
+      }
+    },
+    {
+      "id": "chunk-text",
+      "name": "Chunk Text (512 tokens, 50 overlap)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1080, 300],
+      "parameters": {
+        "language": "javaScript",
+        "jsCode": "// Simple word-boundary chunker — replace with tiktoken in production\nconst text = $input.first().json;\nconst docId = $('fetch-documents').item.json.id;\nconst docTitle = $('fetch-documents').item.json.fields.Title;\nconst words = text.split(/\\s+/).filter(Boolean);\nconst chunkSize = 400;  // ~512 tokens\nconst overlap = 40;\nconst chunks = [];\n\nfor (let i = 0; i < words.length; i += chunkSize - overlap) {\n  const chunk = words.slice(i, i + chunkSize).join(' ');\n  if (chunk.length > 50) {\n    chunks.push({\n      json: {\n        content: chunk,\n        chunkIndex: chunks.length,\n        sourceDocId: docId,\n        sourceTitle: docTitle,\n        metadata: {\n          title: docTitle,\n          category: $('fetch-documents').item.json.fields.Category || 'general',\n          language: 'en'\n        }\n      }\n    });\n  }\n}\n\nreturn chunks;"
+      }
+    },
+    {
+      "id": "generate-embeddings",
+      "name": "Generate Embeddings (OpenAI)",
+      "type": "@n8n/n8n-nodes-langchain.embeddingsOpenAi",
+      "typeVersion": 1,
+      "position": [1300, 300],
+      "parameters": {
+        "model": "text-embedding-3-small",
+        "options": { "dimensions": 1536 }
+      },
+      "credentials": { "openAiApi": "MPE-OpenAI" }
+    },
+    {
+      "id": "store-in-postgres",
+      "name": "Store in PostgreSQL pgvector",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2,
+      "position": [1520, 300],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO document_embeddings (id, content, source_doc_id, chunk_index, embedding, metadata, created_at) VALUES (gen_random_uuid(), $1, $2, $3, $4::vector, $5::jsonb, NOW()) ON CONFLICT (source_doc_id, chunk_index) DO UPDATE SET content = EXCLUDED.content, embedding = EXCLUDED.embedding, metadata = EXCLUDED.metadata, updated_at = NOW() RETURNING id",
+        "additionalFields": {
+          "queryParameters": "={{ [$json.content, $json.sourceDocId, $json.chunkIndex, JSON.stringify($json.embedding), JSON.stringify($json.metadata)] }}"
+        }
+      },
+      "credentials": { "postgres": "MPE-PostgreSQL" }
+    },
+    {
+      "id": "mark-complete",
+      "name": "Mark Document as Indexed in Airtable",
+      "type": "n8n-nodes-base.airtable",
+      "typeVersion": 2,
+      "position": [1740, 300],
+      "parameters": {
+        "operation": "update",
+        "base": { "value": "appMPEDocBase" },
+        "table": { "value": "tblDocuments" },
+        "id": "={{ $('fetch-documents').item.json.id }}",
+        "fieldsUi": {
+          "fieldValues": [
+            { "fieldId": "fldStatus",    "fieldValue": "indexed" },
+            { "fieldId": "fldIndexedAt", "fieldValue": "={{ new Date().toISOString() }}" },
+            { "fieldId": "fldChunkCount","fieldValue": "={{ $json.chunkCount }}" }
+          ]
+        }
+      },
+      "credentials": { "airtableTokenApi": "MPE-Airtable" }
+    },
+    {
+      "id": "notify-completion",
+      "name": "Notify via Webhook",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [1960, 300],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.INDEXING_WEBHOOK_URL }}",
+        "bodyParametersUi": {
+          "parameter": [
+            { "name": "event",   "value": "rag.indexing_complete" },
+            { "name": "docId",   "value": "={{ $('fetch-documents').item.json.id }}" },
+            { "name": "chunks",  "value": "={{ $('chunk-text').all().length }}" },
+            { "name": "ts",      "value": "={{ new Date().toISOString() }}" }
+          ]
+        }
+      }
+    }
+  ],
+  "connections": {
+    "schedule-trigger":    { "main": [[{ "node": "fetch-documents",     "type": "main", "index": 0 }]] },
+    "fetch-documents":     { "main": [[{ "node": "split-docs",          "type": "main", "index": 0 }]] },
+    "split-docs":          { "main": [[{ "node": "fetch-content",       "type": "main", "index": 0 }]] },
+    "fetch-content":       { "main": [[{ "node": "chunk-text",          "type": "main", "index": 0 }]] },
+    "chunk-text":          { "main": [[{ "node": "generate-embeddings", "type": "main", "index": 0 }]] },
+    "generate-embeddings": { "main": [[{ "node": "store-in-postgres",   "type": "main", "index": 0 }]] },
+    "store-in-postgres":   { "main": [[{ "node": "mark-complete",       "type": "main", "index": 0 }]] },
+    "mark-complete":       { "main": [[{ "node": "notify-completion",   "type": "main", "index": 0 }]] }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "errorWorkflow": "mpe-error-handler"
+  },
+  "tags": ["rag", "vector-db", "postgresql", "pgvector", "embeddings", "openai", "airtable"]
+}
