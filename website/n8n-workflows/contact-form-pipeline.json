@@ -1,0 +1,216 @@
+{
+  "name": "MPE — Contact Form → CRM + Notification Pipeline",
+  "description": "Receives a contact form submission via webhook, validates the payload against JSON Schema, creates a CRM record, sends a Slack notification, and triggers a follow-up email sequence.",
+  "version": "2.0",
+  "nodes": [
+    {
+      "id": "webhook-trigger",
+      "name": "Webhook Trigger",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 1,
+      "position": [200, 300],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "mpe-contact-form",
+        "responseMode": "lastNode",
+        "options": {
+          "allowedOrigins": "https://mpeconsultinggroup.com"
+        }
+      }
+    },
+    {
+      "id": "schema-validation",
+      "name": "Validate JSON Schema",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [420, 300],
+      "parameters": {
+        "language": "javaScript",
+        "jsCode": "// Validate required fields against ContactInquiry schema\nconst data = $input.first().json.body;\nconst required = ['name', 'email', 'message'];\nconst missing = required.filter(f => !data[f]);\n\nif (missing.length) {\n  throw new Error(`Validation failed — missing fields: ${missing.join(', ')}`);\n}\n\nconst emailRegex = /^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/;\nif (!emailRegex.test(data.email)) {\n  throw new Error('Invalid email format');\n}\n\n// Sanitise and enrich\nreturn [{\n  json: {\n    ...data,\n    name: data.name.trim().substring(0, 120),\n    email: data.email.toLowerCase().trim(),\n    message: data.message.trim().substring(0, 5000),\n    metadata: {\n      ...data.metadata,\n      submittedAt: new Date().toISOString(),\n      source: 'website-contact-form'\n    }\n  }\n}];"
+      }
+    },
+    {
+      "id": "check-duplicate",
+      "name": "Check Duplicate in PostgreSQL",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2,
+      "position": [640, 300],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT id, created_at FROM contact_inquiries WHERE email = $1 AND created_at > NOW() - INTERVAL '1 hour' LIMIT 1",
+        "additionalFields": {
+          "queryParameters": "={{ [$json.email] }}"
+        }
+      },
+      "credentials": { "postgres": "MPE-PostgreSQL" }
+    },
+    {
+      "id": "duplicate-check",
+      "name": "Is Duplicate?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [860, 300],
+      "parameters": {
+        "conditions": {
+          "number": [{ "value1": "={{ $json.length }}", "operation": "larger", "value2": 0 }]
+        }
+      }
+    },
+    {
+      "id": "save-to-postgres",
+      "name": "Save to PostgreSQL",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2,
+      "position": [1080, 200],
+      "parameters": {
+        "operation": "insert",
+        "table": "contact_inquiries",
+        "columns": "name,email,company,inquiry_type,budget,message,metadata",
+        "additionalFields": {
+          "returnFields": "id,created_at"
+        }
+      },
+      "credentials": { "postgres": "MPE-PostgreSQL" }
+    },
+    {
+      "id": "upsert-crm",
+      "name": "Upsert HubSpot Contact",
+      "type": "n8n-nodes-base.hubspot",
+      "typeVersion": 2,
+      "position": [1300, 200],
+      "parameters": {
+        "resource": "contact",
+        "operation": "upsert",
+        "additionalFields": {
+          "email": "={{ $('schema-validation').item.json.email }}",
+          "firstname": "={{ $('schema-validation').item.json.name.split(' ')[0] }}",
+          "lastname": "={{ $('schema-validation').item.json.name.split(' ').slice(1).join(' ') }}",
+          "company": "={{ $('schema-validation').item.json.company }}",
+          "hs_lead_status": "NEW",
+          "lifecyclestage": "lead"
+        }
+      },
+      "credentials": { "hubspotApi": "MPE-HubSpot" }
+    },
+    {
+      "id": "sync-airtable",
+      "name": "Sync to Airtable CRM Base",
+      "type": "n8n-nodes-base.airtable",
+      "typeVersion": 2,
+      "position": [1300, 380],
+      "parameters": {
+        "operation": "create",
+        "base": { "value": "appMPECRMBase" },
+        "table": { "value": "tblContactInquiries" },
+        "fieldsUi": {
+          "fieldValues": [
+            { "fieldId": "fldName",        "fieldValue": "={{ $('schema-validation').item.json.name }}" },
+            { "fieldId": "fldEmail",       "fieldValue": "={{ $('schema-validation').item.json.email }}" },
+            { "fieldId": "fldCompany",     "fieldValue": "={{ $('schema-validation').item.json.company }}" },
+            { "fieldId": "fldService",     "fieldValue": "={{ $('schema-validation').item.json.inquiryType }}" },
+            { "fieldId": "fldBudget",      "fieldValue": "={{ $('schema-validation').item.json.budget }}" },
+            { "fieldId": "fldMessage",     "fieldValue": "={{ $('schema-validation').item.json.message }}" },
+            { "fieldId": "fldStatus",      "fieldValue": "New Lead" },
+            { "fieldId": "fldSubmittedAt", "fieldValue": "={{ $('schema-validation').item.json.metadata.submittedAt }}" }
+          ]
+        }
+      },
+      "credentials": { "airtableTokenApi": "MPE-Airtable" }
+    },
+    {
+      "id": "slack-notify",
+      "name": "Slack — New Lead Notification",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2,
+      "position": [1520, 200],
+      "parameters": {
+        "channel": "#new-leads",
+        "text": "🎯 *New Lead Received*",
+        "otherOptions": {
+          "blocks": [
+            {
+              "type": "section",
+              "text": {
+                "type": "mrkdwn",
+                "text": "*🎯 New MPE Inquiry*\n*Name:* {{ $('schema-validation').item.json.name }}\n*Email:* {{ $('schema-validation').item.json.email }}\n*Company:* {{ $('schema-validation').item.json.company || 'N/A' }}\n*Service:* {{ $('schema-validation').item.json.inquiryType || 'Not specified' }}\n*Budget:* {{ $('schema-validation').item.json.budget || 'Not specified' }}"
+              }
+            },
+            {
+              "type": "section",
+              "text": {
+                "type": "mrkdwn",
+                "text": "*Message:*\n{{ $('schema-validation').item.json.message.substring(0, 300) }}..."
+              }
+            }
+          ]
+        }
+      },
+      "credentials": { "slackApi": "MPE-Slack" }
+    },
+    {
+      "id": "send-confirmation",
+      "name": "Send Confirmation Email",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2,
+      "position": [1520, 380],
+      "parameters": {
+        "fromEmail": "info@mpeconsultinggroup.com",
+        "toEmail": "={{ $('schema-validation').item.json.email }}",
+        "subject": "We received your inquiry — MPE Consulting Group",
+        "emailType": "html",
+        "html": "<p>Hi {{ $('schema-validation').item.json.name.split(' ')[0] }},</p><p>Thank you for reaching out to MPE Consulting Group. We've received your inquiry and a member of our team will be in touch within one business day.</p><p>In the meantime, explore our <a href='https://mpeconsultinggroup.com/services'>services</a> or <a href='https://mpeconsultinggroup.com/technology'>technology stack</a>.</p><p>Best regards,<br/>The MPE Consulting Team</p>"
+      }
+    },
+    {
+      "id": "respond-200",
+      "name": "Respond 200 OK",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [1740, 200],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={ \"success\": true, \"message\": \"Inquiry received\" }"
+      }
+    },
+    {
+      "id": "respond-409",
+      "name": "Respond 409 Duplicate",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [1080, 440],
+      "parameters": {
+        "respondWith": "json",
+        "responseCode": 409,
+        "responseBody": "={ \"success\": false, \"message\": \"A duplicate submission was detected\" }"
+      }
+    }
+  ],
+  "connections": {
+    "webhook-trigger":   { "main": [[{ "node": "schema-validation", "type": "main", "index": 0 }]] },
+    "schema-validation": { "main": [[{ "node": "check-duplicate",   "type": "main", "index": 0 }]] },
+    "check-duplicate":   { "main": [[{ "node": "duplicate-check",   "type": "main", "index": 0 }]] },
+    "duplicate-check":   {
+      "main": [
+        [{ "node": "respond-409",   "type": "main", "index": 0 }],
+        [{ "node": "save-to-postgres", "type": "main", "index": 0 }]
+      ]
+    },
+    "save-to-postgres":  {
+      "main": [[
+        { "node": "upsert-crm",    "type": "main", "index": 0 },
+        { "node": "sync-airtable", "type": "main", "index": 0 }
+      ]]
+    },
+    "upsert-crm":   { "main": [[{ "node": "slack-notify",       "type": "main", "index": 0 }]] },
+    "sync-airtable":{ "main": [[{ "node": "send-confirmation",  "type": "main", "index": 0 }]] },
+    "slack-notify": { "main": [[{ "node": "respond-200",        "type": "main", "index": 0 }]] }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner",
+    "errorWorkflow": "mpe-error-handler"
+  },
+  "tags": ["contact-form", "crm", "webhook", "postgres", "airtable", "hubspot"],
+  "createdAt": "2026-06-07T00:00:00.000Z"
+}
